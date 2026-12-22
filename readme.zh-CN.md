@@ -43,13 +43,53 @@ interval : 30
 | 配置项 | 说明 |
 |---|---|
 | `name` | job 名称，作为 label `prom_cronjob_name` |
-| `url` | exporter 的 metrics 地址 |
+| `url` | exporter 的 metrics 地址，`http://` 或 `https://` |
+| `url_*` | 可选，抓取 `url` 时的认证和 TLS，见 [抓取认证与 TLS](#抓取认证与-tls) |
 | `interval` | 抓取间隔（秒，daemon 模式） |
 | `prometheus_url` | 可选，remote write 地址，见 [remote write](#remote-write) |
 | `labels` | 可选，自定义 label；与抓到的同名 label 冲突时原值保留为 `exported_<name>`，见 [自定义 label](#自定义-label) |
 | `labels_overwrite` | 可选，自定义 label；与抓到的同名 label 冲突时直接覆盖，见 [自定义 label](#自定义-label) |
 
 `[DEFAULT]` 中的配置对同一文件里的所有 job 生效，`[DEFAULT]` 本身不是 job。
+
+## 抓取认证与 TLS
+
+exporter 开启了 Basic auth、bearer token 或 TLS 时（如 node_exporter 的 `--web.config.file`）：
+
+```ini
+[node]
+name : node
+url : https://localhost:9100/metrics
+interval : 30
+# Basic auth
+url_username : user
+url_password_file : /etc/prom-textfile/node.password
+# 或 bearer token，同时配置时 bearer token 优先
+# url_bearer_token_file : /etc/prom-textfile/node.token
+# 签发 exporter 证书的 CA；不配置时用系统 CA
+url_ca_file : /etc/prom-textfile/ca.pem
+# 客户端证书，exporter 要求客户端证书（mTLS）时配置
+url_cert_file : /etc/prom-textfile/client.pem
+url_key_file : /etc/prom-textfile/client-key.pem
+```
+
+| 配置项 | 说明 |
+|---|---|
+| `url_username`、`url_password` | Basic auth |
+| `url_password_file` | 从文件读密码（去掉末尾换行） |
+| `url_bearer_token` | `Authorization: Bearer <token>`，优先于 Basic auth |
+| `url_bearer_token_file` | 从文件读 token |
+| `url_ca_file` | 校验 exporter 证书用的 CA 文件（PEM） |
+| `url_cert_file`、`url_key_file` | mTLS 客户端证书和私钥（PEM）；私钥在 `url_cert_file` 里时可以不配 `url_key_file` |
+| `url_insecure_skip_verify` | `true` 时不校验 exporter 的证书和主机名，只用于测试 |
+| `url_tls_min_version`、`url_tls_max_version` | `TLS10`、`TLS11`、`TLS12` 或 `TLS13`，与 prometheus 的 `min_version` 取值相同。默认用 python 和系统 openssl 的默认值，python 3.10 起为 TLS 1.2 和 1.3 |
+
+- `*_file` 每次抓取都重新读取，更换密码或 token 后不用重启。同时配置了值和 `*_file` 时用值。
+- 用 `*_file` 并设权限 `0600`，密码不写在 ini 里。日志中密码和 token 显示为 `<secret>`。
+- 重定向后不再发送 `Authorization` 头。
+- CI 在每个 python 版本和 Linux 发行版上测试 TLS 1.2 和 1.3。`TLS10` / `TLS11` 只有系统 openssl 仍允许时才能用，目前多数发行版已禁用。python 3.10 起只配 `url_tls_max_version : TLS11` 不够，还要配 `url_tls_min_version`。
+- 共用的配置放 `[DEFAULT]`，对文件里所有 job 生效。
+- 文件读不到或配置不合法时记录错误，该 job 的 `prom_textfile_job_up` 为 `0`，其他 job 照常运行。
 
 ## 自定义 label
 
@@ -108,6 +148,9 @@ prometheus_url : http://prometheus.example.com:9090/api/v1/write
 prometheus_username : user
 prometheus_password : pass
 prometheus_bearer_token : token
+# 或从文件读取，每次上传都重新读
+# prometheus_password_file : /etc/prom-textfile/rw.password
+# prometheus_bearer_token_file : /etc/prom-textfile/rw.token
 ```
 
 远端 prometheus 需要开启 remote write 接收：
@@ -154,7 +197,7 @@ remote write 状态写到本地 textfile `<prom_file_name>_remote_write.prom`，
 python3 -m unittest discover -s tests -v
 ```
 
-集成测试，会下载 node_exporter（校验 sha256）并启动两个实例，验证 cron/daemon 两种模式的输出能被 textfile collector 正常读取（`node_textfile_scrape_error 0`）。需要 linux amd64、bash、curl，占用端口 19100/19101：
+集成测试，会下载 node_exporter（校验 sha256）并启动三个实例，验证 cron/daemon 两种模式的输出能被 textfile collector 正常读取（`node_textfile_scrape_error 0`）。第三个实例要求 https、客户端证书和 Basic auth：配置正确时能抓到（包括只用 TLS 1.2、只用 TLS 1.3），密码错误、没有客户端证书、CA 不匹配时失败。测试证书在 `tests/certs`（用 `tests/certs/gen.sh` 重新生成；私钥是公开的，只用于测试）。需要 linux amd64、bash、curl、htpasswd（apache2-utils / httpd-tools），占用端口 19100/19101/19102：
 
 ```sh
 tests/integration.sh
@@ -190,9 +233,9 @@ GitHub Actions 配置在 `.github/workflows/`：
 | 维度 | 覆盖 |
 |---|---|
 | Python 版本 | 3.8 到最新正式版的每个小版本（`actions/setup-python`）。版本列表在运行时从 setup-python 的 [versions manifest](https://github.com/actions/python-versions) 读取，新的正式版可用后自动加入测试；目前为 3.8–3.15 |
-| Linux 发行版 | Ubuntu 22.04 / 24.04、Debian 12 / 13、RHEL UBI 8 / 9 / 10、Fedora latest、Amazon Linux 2023、openSUSE Leap 15.6 / Tumbleweed |
+| Linux 发行版 | 每个发行版最新的稳定版本：Ubuntu 26.04、Debian 13、RHEL UBI 10、Fedora latest、Amazon Linux 2023、openSUSE Leap 16.0 / Tumbleweed |
 
-发行版测试在容器中运行，使用发行版自带的 `python3`（UBI 8 和 Leap 15.6 使用 `python3.11`）。
+发行版测试在容器中运行，使用发行版自带的 `python3`。
 
 来自 fork 的 pull request，首次运行 workflow 需要仓库维护者在 PR 页面批准。
 

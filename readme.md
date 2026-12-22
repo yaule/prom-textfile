@@ -43,13 +43,53 @@ interval : 30
 | Key | Description |
 |---|---|
 | `name` | Job name, added as label `prom_cronjob_name` |
-| `url` | Exporter metrics URL |
+| `url` | Exporter metrics URL; `http://` or `https://` |
+| `url_*` | Optional, auth and TLS for scraping `url`, see [scrape auth and TLS](#scrape-auth-and-tls) |
 | `interval` | Scrape interval in seconds (daemon mode) |
 | `prometheus_url` | Optional, remote write URL, see [remote write](#remote-write) |
 | `labels` | Optional, custom labels; on a clash the scraped label is kept as `exported_<name>`, see [custom labels](#custom-labels) |
 | `labels_overwrite` | Optional, custom labels that overwrite a scraped label with the same name, see [custom labels](#custom-labels) |
 
 Keys in a `[DEFAULT]` section apply to every job in the same file. `[DEFAULT]` itself is not a job.
+
+## scrape auth and TLS
+
+For an exporter protected by Basic auth, a bearer token or TLS (for example node_exporter with `--web.config.file`):
+
+```ini
+[node]
+name : node
+url : https://localhost:9100/metrics
+interval : 30
+# Basic auth
+url_username : user
+url_password_file : /etc/prom-textfile/node.password
+# or a bearer token; it wins when both are set
+# url_bearer_token_file : /etc/prom-textfile/node.token
+# CA that signed the exporter's certificate; default: system CAs
+url_ca_file : /etc/prom-textfile/ca.pem
+# client certificate, for an exporter that requires one (mTLS)
+url_cert_file : /etc/prom-textfile/client.pem
+url_key_file : /etc/prom-textfile/client-key.pem
+```
+
+| Key | Description |
+|---|---|
+| `url_username`, `url_password` | Basic auth |
+| `url_password_file` | Read the password from a file instead (trailing newline removed) |
+| `url_bearer_token` | `Authorization: Bearer <token>`; wins over Basic auth |
+| `url_bearer_token_file` | Read the token from a file instead |
+| `url_ca_file` | CA file (PEM) to verify the exporter's certificate |
+| `url_cert_file`, `url_key_file` | Client certificate and key (PEM) for mTLS; `url_key_file` can be left out if the key is in `url_cert_file` |
+| `url_insecure_skip_verify` | `true` skips verifying the exporter's certificate and host name. Only for testing |
+| `url_tls_min_version`, `url_tls_max_version` | `TLS10`, `TLS11`, `TLS12` or `TLS13`, same values as Prometheus's `min_version`. Default: the Python and system OpenSSL defaults, TLS 1.2 and 1.3 on Python 3.10+ |
+
+- `*_file` keys are read again on every scrape, so a rotated password or token takes effect without a restart. A value set directly wins over its `*_file`.
+- Keep secrets out of the ini by using `*_file` with mode `0600`. Passwords and tokens are shown as `<secret>` in logs.
+- The `Authorization` header is not sent again after a redirect.
+- TLS 1.2 and 1.3 are tested on every Python version and Linux distribution in CI. `TLS10` / `TLS11` only work if the system OpenSSL still allows them; most current distributions disable them. Setting only `url_tls_max_version : TLS11` is not enough on Python 3.10+, also set `url_tls_min_version`.
+- Put shared keys in `[DEFAULT]` to use them for every job in the file.
+- If a file cannot be read or a key is invalid, the error is logged and that job's `prom_textfile_job_up` is `0`; other jobs keep running.
 
 ## custom labels
 
@@ -108,6 +148,9 @@ prometheus_url : http://prometheus.example.com:9090/api/v1/write
 prometheus_username : user
 prometheus_password : pass
 prometheus_bearer_token : token
+# or read them from a file, re-read on every upload
+# prometheus_password_file : /etc/prom-textfile/rw.password
+# prometheus_bearer_token_file : /etc/prom-textfile/rw.token
 ```
 
 The remote Prometheus must enable the remote write receiver:
@@ -154,7 +197,7 @@ Unit tests, Python 3 standard library only:
 python3 -m unittest discover -s tests -v
 ```
 
-Integration test: downloads node_exporter (sha256 verified), starts two instances, and checks that the output of both cron and daemon mode is read by the textfile collector without errors (`node_textfile_scrape_error 0`). Requires linux amd64, bash and curl, and uses ports 19100/19101:
+Integration test: downloads node_exporter (sha256 verified), starts three instances, and checks that the output of both cron and daemon mode is read by the textfile collector without errors (`node_textfile_scrape_error 0`). The third instance requires https, a client certificate and Basic auth; scraping it with the right settings, including TLS 1.2 only and TLS 1.3 only, must work, and with a wrong password, no client certificate or an untrusted CA must fail. The test certificates are in `tests/certs` (regenerate with `tests/certs/gen.sh`; their keys are public, use them only for tests). Requires linux amd64, bash, curl and htpasswd (apache2-utils / httpd-tools), and uses ports 19100/19101/19102:
 
 ```sh
 tests/integration.sh
@@ -190,9 +233,9 @@ GitHub Actions workflows are in `.github/workflows/`:
 | Dimension | Coverage |
 |---|---|
 | Python versions | Every minor version from 3.8 to the latest stable release (`actions/setup-python`). The list is read at run time from setup-python's [versions manifest](https://github.com/actions/python-versions), so a new release is tested as soon as it is available; currently 3.8–3.15 |
-| Linux distributions | Ubuntu 22.04 / 24.04, Debian 12 / 13, RHEL UBI 8 / 9 / 10, Fedora latest, Amazon Linux 2023, openSUSE Leap 15.6 / Tumbleweed |
+| Linux distributions | The latest stable release of each: Ubuntu 26.04, Debian 13, RHEL UBI 10, Fedora latest, Amazon Linux 2023, openSUSE Leap 16.0 / Tumbleweed |
 
-Distribution tests run in containers with the distribution's own packaged `python3` (`python3.11` on UBI 8 and Leap 15.6).
+Distribution tests run in containers with the distribution's own packaged `python3`.
 
 For pull requests from forks, a maintainer has to approve the first workflow run on the PR page.
 
